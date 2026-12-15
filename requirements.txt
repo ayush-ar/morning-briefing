@@ -1,6 +1,8 @@
 telethon
 cryptg
+python-dotenv
+openai
+pypdf
 google-genai
 edge-tts
 markdown
-python-dotenv
