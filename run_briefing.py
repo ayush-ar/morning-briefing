@@ -1,4 +1,4 @@
-import asyncio, os, re, shutil, time
+import asyncio, os, re, shutil, sys, time, traceback, urllib.request, urllib.parse
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from telethon import TelegramClient
@@ -12,6 +12,7 @@ API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION_STRING"]
 IST = timezone(timedelta(hours=5, minutes=30))
+SITE_URL = "https://ayush-ar.github.io/morning-briefing/"
 
 # Build free multi-provider cascade (Groq -> OpenRouter -> Gemini)
 PROVIDERS = []
@@ -51,36 +52,64 @@ def classify(name):
             return lbl
     return None
 
+async def notify_telegram(message, audio_path=None):
+    # 1. Optional Bot API push notification (gives loud mobile push alert if configured)
+    bot_token = os.environ.get("TG_BOT_TOKEN")
+    chat_id = os.environ.get("TG_CHAT_ID")
+    if bot_token and chat_id:
+        try:
+            data = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode()
+            urllib.request.urlopen(f"https://api.telegram.org/bot{bot_token}/sendMessage", data=data, timeout=15)
+        except Exception as e:
+            print("Bot notify warning:", e)
+
+    # 2. Always deliver to Telegram Saved Messages ("me") with MP3 attached on success
+    try:
+        async with TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH) as tg:
+            if audio_path and os.path.exists(audio_path):
+                await tg.send_file("me", audio_path, caption=message[:1020])
+            else:
+                await tg.send_message("me", message[:4000])
+    except Exception as e:
+        print("Saved Messages notify warning:", e)
+
+async def scan_channels(tg, morning_cutoff, night_cutoff):
+    found = {}
+    for cid in CHANNELS:
+        async for msg in tg.iter_messages(cid, limit=60):
+            if msg.date < night_cutoff:
+                break
+            if msg.file and msg.file.name and msg.file.name.lower().endswith(".pdf"):
+                lbl = classify(msg.file.name)
+                if not lbl or lbl in found:
+                    continue
+                if is_morning_edition(lbl) and msg.date < morning_cutoff:
+                    continue
+                if "Delhi" in lbl and lbl.replace("Delhi", "Bengaluru") in found:
+                    continue
+                dest = "./todays_papers/" + re.sub(r"[^a-zA-Z0-9._-]", "_", msg.file.name)
+                print(f"Downloading [{lbl}]...")
+                await msg.download_media(file=dest)
+                found[lbl] = dest
+                await asyncio.sleep(1.0)
+    return found
+
 async def fetch_papers():
     shutil.rmtree("./todays_papers", ignore_errors=True)
     os.makedirs("./todays_papers", exist_ok=True)
     now_ist = datetime.now(IST)
     today_start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
-    # Morning editions (Indian + FT): uploaded today (12:00 AM IST onward, before 11 AM run)
     morning_cutoff = today_start_ist.astimezone(timezone.utc)
-    # Night-before editions (NYT, WaPo, Guardian): uploaded ~10-11 PM IST previous night (4:00 PM IST yesterday onward)
     night_cutoff = (today_start_ist - timedelta(hours=8)).astimezone(timezone.utc)
 
-    found = {}
     async with TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH) as tg:
-        for cid in CHANNELS:
-            async for msg in tg.iter_messages(cid, limit=60):
-                if msg.date < night_cutoff:
-                    break
-                if msg.file and msg.file.name and msg.file.name.lower().endswith(".pdf"):
-                    lbl = classify(msg.file.name)
-                    if not lbl or lbl in found:
-                        continue
-                    # Skip yesterday's morning editions; only accept today's morning upload
-                    if is_morning_edition(lbl) and msg.date < morning_cutoff:
-                        continue
-                    if "Delhi" in lbl and lbl.replace("Delhi", "Bengaluru") in found:
-                        continue
-                    dest = "./todays_papers/" + re.sub(r"[^a-zA-Z0-9._-]", "_", msg.file.name)
-                    print(f"Downloading [{lbl}]...")
-                    await msg.download_media(file=dest)
-                    found[lbl] = dest
-                    await asyncio.sleep(1.0)
+        found = await scan_channels(tg, morning_cutoff, night_cutoff)
+        # Fallback for off-hours manual tests (e.g., running at 1 AM before morning papers drop)
+        if not any(is_morning_edition(k) for k in found):
+            print("No morning editions posted yet; falling back to rolling 24h window for immediate run...")
+            rolling_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+            found = await scan_channels(tg, rolling_24h, rolling_24h)
+
     for b in ["Business Standard", "Economic Times"]:
         if f"{b} (Bengaluru)" in found and f"{b} (Delhi)" in found:
             del found[f"{b} (Delhi)"]
@@ -101,3 +130,106 @@ def ask_llm(prompt_text):
                     temperature=0.3,
                 )
                 return res.choices[0].message.content
+            except Exception as e:
+                last_err = e
+                print(f"{label} error ({str(e)[:120]}), retrying/switching...")
+                time.sleep(8)
+    raise last_err
+
+def read_pdf_text(path, max_pages=14, max_chars=22000):
+    reader = PdfReader(path)
+    chunks = []
+    for page in reader.pages[:max_pages]:
+        txt = page.extract_text() or ""
+        if txt.strip():
+            chunks.append(txt)
+        if sum(len(c) for c in chunks) >= max_chars:
+            break
+    return "\n".join(chunks)[:max_chars]
+
+def extract_one(lbl, path, ed_date):
+    print(f"Extracting {lbl} [{ed_date}]...")
+    paper_text = read_pdf_text(path)
+    p = (f"You are an analyst reading {lbl} (Edition Date: {ed_date}). Extract ONLY the top 5 strategic stories on "
+         "capital flows, AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts. "
+         "Output Source (with Edition Date), Headline, Key Data, and Strategic Signal (3 sentences).\n\n"
+         f"NEWSPAPER TEXT:\n{paper_text}")
+    return ask_llm(p)
+
+def build_all(extracts, found_list, dated_list, missing):
+    with open("executive_prompt.txt") as f:
+        master = f.read()
+    meta = f"INCLUDED ({len(dated_list)}): {', '.join(dated_list)}\nMISSING: {', '.join(missing) or 'None'}\n"
+    briefing = ask_llm(f"{master}\n\n{meta}\n\nEXTRACTS:\n{extracts}")
+    time.sleep(10)
+    now_ist = datetime.now(IST)
+    day = now_ist.strftime("%A, %B %d")
+    prev_day = (now_ist - timedelta(days=1)).strftime("%B %d")
+    miss_txt = f"Note briefly that {', '.join(missing)} were not posted by press time." if missing else ""
+    pod_p = (f"Convert the briefing below into a solo-host morning podcast script (like Mint Top of the Morning). "
+             f"Start verbatim: 'Good morning. It is {day}. Today's executive intelligence briefing "
+             f"is distilled from {len(found_list)} editions: {', '.join(found_list)}.' "
+             f"Note naturally that The New York Times, Washington Post, and Guardian reflect the {prev_day} evening press cycle while the Indian dailies and Financial Times editions are from this morning. {miss_txt} "
+             "No markdown, bullets, or section letters. Spell out bps and crore rupees. 1500-1800 words.\n\n"
+             f"BRIEFING:\n{briefing}")
+    script = ask_llm(pod_p)
+    return briefing, script
+
+async def run_pipeline():
+    if not PROVIDERS:
+        raise RuntimeError("Set at least one API key secret: GROQ_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY")
+    found, missing = await fetch_papers()
+    if not found:
+        raise RuntimeError("No matching newspaper PDFs found in Telegram channels.")
+
+    now_ist = datetime.now(IST)
+    today_date = now_ist.strftime("%d %b %Y")
+    prev_date = (now_ist - timedelta(days=1)).strftime("%d %b %Y")
+    dated_list = [f"{lbl} ({today_date if is_morning_edition(lbl) else prev_date})" for lbl in found]
+    print("Matched:", dated_list, "| Missing:", missing)
+
+    parts = []
+    for i, (lbl, path) in enumerate(found.items()):
+        ed_date = today_date if is_morning_edition(lbl) else prev_date
+        parts.append(extract_one(lbl, path, ed_date))
+        if i < len(found) - 1:
+            time.sleep(12)
+
+    flist = list(found.keys())
+    briefing, script = build_all("\n---\n".join(parts), flist, dated_list, missing)
+
+    os.makedirs("./docs", exist_ok=True)
+    mp3_path = "./docs/today.mp3"
+    await edge_tts.Communicate(script, voice="en-US-AvaNeural", rate="+15%").save(mp3_path)
+
+    now = now_ist.strftime("%d %b %Y • %I:%M %p IST")
+    ok = "".join(f"<span style='background:#102a21;color:#34d399;padding:3px 8px;border-radius:99px;font-size:12px;margin-right:5px'>✓ {p}</span>" for p in dated_list)
+    ms = "".join(f"<span style='background:#2d1619;color:#f87171;padding:3px 8px;border-radius:99px;font-size:12px;margin-right:5px'>✕ {p}</span>" for p in missing)
+    body = markdown.markdown(briefing, extensions=["tables"])
+    html = f"<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Briefing</title></head><body style='font-family:sans-serif;max-width:740px;margin:auto;padding:20px;background:#0d1017;color:#e5e7eb;line-height:1.6'><div style='position:sticky;top:8px;background:#161b26;padding:14px;border-radius:12px;border:1px solid #2a3346'><div style='font-size:12px;color:#94a3b8'>{now}</div><audio controls src='today.mp3' style='width:100%;margin:8px 0'></audio><div>{ok}{ms}</div></div>{body}</body></html>"
+    with open("./docs/index.html", "w") as f:
+        f.write(html)
+    with open("./docs/last_success.txt", "w") as f:
+        f.write(now_ist.strftime("%Y-%m-%d"))
+
+    summary_msg = (
+        f"✅ Morning Briefing Ready ({now})\n"
+        f"📰 Editions ({len(flist)}/8): {', '.join(flist)}\n"
+        f"⚠️ Missing: {', '.join(missing) or 'None'}\n"
+        f"🔗 Listen & Read: {SITE_URL}"
+    )
+    await notify_telegram(summary_msg, audio_path=mp3_path)
+    print("\nDONE!")
+
+async def main():
+    try:
+        await run_pipeline()
+    except Exception as e:
+        err_detail = traceback.format_exc()[-1200:]
+        now = datetime.now(IST).strftime("%d %b %Y • %I:%M %p IST")
+        fail_msg = f"❌ Morning Briefing FAILED ({now})\nReason: {e}\n\n{err_detail}"
+        print(fail_msg)
+        await notify_telegram(fail_msg)
+        sys.exit(1)
+
+asyncio.run(main())
