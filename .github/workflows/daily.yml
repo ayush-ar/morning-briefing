@@ -19,7 +19,7 @@ jobs:
 
       - name: Skip backup run if today already succeeded
         id: check
-        if: github.event_name == 'schedule'
+        if: github.event.schedule == '5 6 * * 1-5'
         run: |
           TODAY=$(TZ='Asia/Kolkata' date +%Y-%m-%d)
           if [ -f docs/last_success.txt ] && [ "$(cat docs/last_success.txt)" = "$TODAY" ]; then
