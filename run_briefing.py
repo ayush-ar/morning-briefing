@@ -25,7 +25,7 @@ RULES = [
     ("The Washington Post", r"(washington[-_\s]*post|\bwapo\b)", ""),
     ("The Guardian UK", r"the\s*guardian\s*uk", "(g2|journal)"),
 ]
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-4-hydrogen"
 
 def classify(name):
     fn = name.lower()
@@ -62,18 +62,23 @@ async def fetch_papers():
     missing = [p for p in core if not any(k.startswith(p) for k in found)]
     return found, missing
 
-def ask_gemini(contents, retries=4):
-    for attempt in range(retries):
-        try:
-            return client_ai.models.generate_content(model=MODEL, contents=contents)
-        except Exception as e:
-            if ("503" in str(e) or "429" in str(e)) and attempt < retries - 1:
-                wait = 30 * (attempt + 1)
-                print(f"Gemini busy ({e}). Retrying in {wait}s...")
-                time.sleep(wait)
-            else:
-                # Fallback to gemini-2.5-flash if primary model stays overloaded
-                return client_ai.models.generate_content(model="gemini-2.5-flash", contents=contents)
+def ask_gemini(contents, preferred=MODEL):
+    cascade = [preferred, "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    # Remove duplicates while preserving order
+    models = list(dict.fromkeys(cascade))
+    last_err = None
+    for m in models:
+        for attempt in range(2):
+            try:
+                return client_ai.models.generate_content(model=m, contents=contents)
+            except Exception as e:
+                last_err = e
+                if "503" in str(e) or "429" in str(e):
+                    print(f"{m} busy, switching/retrying in 10s...")
+                    time.sleep(10)
+                else:
+                    break
+    raise last_err
                 
 def extract_one(lbl, path):
     print(f"Extracting {lbl}...")
@@ -81,7 +86,7 @@ def extract_one(lbl, path):
     p = (f"Analyst reading {lbl}. Extract ONLY top 5 strategic stories on capital flows, "
          "AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts. "
          "Output Source, Headline, Key Data, and Strategic Signal (3 sentences).")
-    res = ask_gemini([up, p])
+    res = ask_gemini([up, p], preferred="gemini-3.5-flash-lite")
     client_ai.files.delete(name=up.name)
     return res.text
 
@@ -91,7 +96,7 @@ def build_all(extracts, found_list, missing):
     meta = f"INCLUDED ({len(found_list)}): {', '.join(found_list)}\nMISSING: {', '.join(missing) or 'None'}\n"
     briefing = ask_gemini([master, meta, extracts]).text
     time.sleep(15)
-    day = datetime.now().strftime("%A, %B %d")
+    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%A, %B %d")
     miss_txt = f"Note briefly that {', '.join(missing)} were not posted by press time." if missing else ""
     pod_p = (f"Convert to a solo-host morning podcast script (like Mint Top of the Morning). "
              f"Start verbatim: 'Good morning. It is {day}. Today's executive intelligence briefing "
@@ -114,8 +119,8 @@ async def main():
     flist = list(found.keys())
     briefing, script = build_all("\n---\n".join(parts), flist, missing)
     os.makedirs("./docs", exist_ok=True)
-    await edge_tts.Communicate(script, voice="en-IN-PrabhatNeural", rate="+5%").save("./docs/today.mp3")
-    now = datetime.now().strftime("%d %b %Y • %I:%M %p IST")
+    await edge_tts.Communicate(script, voice="en-US-AvaNeural", rate="+15%").save("./docs/today.mp3")
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y • %I:%M %p IST")
     ok = "".join(f"<span style='background:#102a21;color:#34d399;padding:3px 8px;border-radius:99px;font-size:12px;margin-right:5px'>✓ {p}</span>" for p in flist)
     ms = "".join(f"<span style='background:#2d1619;color:#f87171;padding:3px 8px;border-radius:99px;font-size:12px;margin-right:5px'>✕ {p}</span>" for p in missing)
     body = markdown.markdown(briefing, extensions=["tables"])
