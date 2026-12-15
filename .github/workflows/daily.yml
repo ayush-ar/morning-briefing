@@ -1,4 +1,5 @@
 name: Daily Morning Briefing
+
   on:
   schedule:
     # 05:30 UTC = 11:00 AM IST, Monday through Friday
