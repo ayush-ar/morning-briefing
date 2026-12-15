@@ -3,14 +3,28 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from google import genai
+from openai import OpenAI
+from pypdf import PdfReader
 import edge_tts, markdown
 
 load_dotenv()
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION_STRING"]
-client_ai = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# Build free multi-provider cascade (Groq -> OpenRouter -> Gemini)
+PROVIDERS = []
+if os.environ.get("GROQ_API_KEY"):
+    groq = OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
+    PROVIDERS.append(("Groq GPT-OSS-120B", groq, "openai/gpt-oss-120b"))
+    PROVIDERS.append(("Groq Qwen3.8-27B", groq, "qwen/qwen3.8-27b"))
+if os.environ.get("OPENROUTER_API_KEY"):
+    or_client = OpenAI(api_key=os.environ["OPENROUTER_API_KEY"], base_url="https://openrouter.ai/api/v1")
+    PROVIDERS.append(("OpenRouter Free", or_client, "openrouter/free"))
+if os.environ.get("GEMINI_API_KEY"):
+    gem_client = OpenAI(api_key=os.environ["GEMINI_API_KEY"], base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+    PROVIDERS.append(("Gemini 3.5 Flash-Lite", gem_client, "gemini-3.5-flash-lite"))
 
 CHANNELS = [-1001973180464, -1002659230571, -1001904655818]
 RULES = [
@@ -25,7 +39,6 @@ RULES = [
     ("The Washington Post", r"(washington[-_\s]*post|\bwapo\b)", ""),
     ("The Guardian UK", r"the\s*guardian\s*uk", "(g2|journal)"),
 ]
-MODEL = "gemini-4-hydrogen"
 
 def classify(name):
     fn = name.lower()
@@ -52,7 +65,7 @@ async def fetch_papers():
                         print(f"Downloading [{lbl}]...")
                         await msg.download_media(file=dest)
                         found[lbl] = dest
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(1.0)
     for b in ["Business Standard", "Economic Times"]:
         if f"{b} (Bengaluru)" in found and f"{b} (Delhi)" in found:
             del found[f"{b} (Delhi)"]
@@ -62,50 +75,62 @@ async def fetch_papers():
     missing = [p for p in core if not any(k.startswith(p) for k in found)]
     return found, missing
 
-def ask_gemini(contents, preferred=MODEL):
-    cascade = [preferred, "gemini-3.8-flash", "gemini-3.5-flash-lite"]
-    # Remove duplicates while preserving order
-    models = list(dict.fromkeys(cascade))
+def ask_llm(prompt_text):
     last_err = None
-    for m in models:
+    for label, client, model in PROVIDERS:
         for attempt in range(2):
             try:
-                return client_ai.models.generate_content(model=m, contents=contents)
+                res = client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt_text}],
+                    temperature=0.3,
+                )
+                return res.choices[0].message.content
             except Exception as e:
                 last_err = e
-                if "503" in str(e) or "429" in str(e):
-                    print(f"{m} busy, switching/retrying in 10s...")
-                    time.sleep(10)
-                else:
-                    break
+                print(f"{label} error ({str(e)[:120]}), retrying/switching...")
+                time.sleep(8)
     raise last_err
-                
+
+def read_pdf_text(path, max_pages=14, max_chars=22000):
+    reader = PdfReader(path)
+    chunks = []
+    for page in reader.pages[:max_pages]:
+        txt = page.extract_text() or ""
+        if txt.strip():
+            chunks.append(txt)
+        if sum(len(c) for c in chunks) >= max_chars:
+            break
+    return "\n".join(chunks)[:max_chars]
+
 def extract_one(lbl, path):
     print(f"Extracting {lbl}...")
-    up = client_ai.files.upload(file=path)
-    p = (f"Analyst reading {lbl}. Extract ONLY top 5 strategic stories on capital flows, "
-         "AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts. "
-         "Output Source, Headline, Key Data, and Strategic Signal (3 sentences).")
-    res = ask_gemini([up, p], preferred="gemini-3.5-flash-lite")
-    client_ai.files.delete(name=up.name)
-    return res.text
+    paper_text = read_pdf_text(path)
+    p = (f"You are an analyst reading {lbl}. Extract ONLY the top 5 strategic stories on "
+         "capital flows, AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts. "
+         "Output Source, Headline, Key Data, and Strategic Signal (3 sentences).\n\n"
+         f"NEWSPAPER TEXT:\n{paper_text}")
+    return ask_llm(p)
 
 def build_all(extracts, found_list, missing):
     with open("executive_prompt.txt") as f:
         master = f.read()
     meta = f"INCLUDED ({len(found_list)}): {', '.join(found_list)}\nMISSING: {', '.join(missing) or 'None'}\n"
-    briefing = ask_gemini([master, meta, extracts]).text
-    time.sleep(15)
-    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%A, %B %d")
+    briefing = ask_llm(f"{master}\n\n{meta}\n\nEXTRACTS:\n{extracts}")
+    time.sleep(10)
+    day = datetime.now(IST).strftime("%A, %B %d")
     miss_txt = f"Note briefly that {', '.join(missing)} were not posted by press time." if missing else ""
-    pod_p = (f"Convert to a solo-host morning podcast script (like Mint Top of the Morning). "
+    pod_p = (f"Convert the briefing below into a solo-host morning podcast script (like Mint Top of the Morning). "
              f"Start verbatim: 'Good morning. It is {day}. Today's executive intelligence briefing "
              f"is distilled from {len(found_list)} editions: {', '.join(found_list)}.' {miss_txt} "
-             "No markdown, bullets, or section letters. Spell out bps and crore rupees. 1500-1800 words.")
-    script = ask_gemini([pod_p, briefing]).text
+             "No markdown, bullets, or section letters. Spell out bps and crore rupees. 1500-1800 words.\n\n"
+             f"BRIEFING:\n{briefing}")
+    script = ask_llm(pod_p)
     return briefing, script
-    
+
 async def main():
+    if not PROVIDERS:
+        raise RuntimeError("Set at least one API key secret: GROQ_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY")
     found, missing = await fetch_papers()
     if not found:
         print("No papers found.")
@@ -115,18 +140,18 @@ async def main():
     for i, (lbl, path) in enumerate(found.items()):
         parts.append(extract_one(lbl, path))
         if i < len(found) - 1:
-            time.sleep(15)
+            time.sleep(12)  # Respects Groq's 8K tokens/min free-tier pacing
     flist = list(found.keys())
     briefing, script = build_all("\n---\n".join(parts), flist, missing)
     os.makedirs("./docs", exist_ok=True)
     await edge_tts.Communicate(script, voice="en-US-AvaNeural", rate="+15%").save("./docs/today.mp3")
-    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y • %I:%M %p IST")
+    now = datetime.now(IST).strftime("%d %b %Y • %I:%M %p IST")
     ok = "".join(f"<span style='background:#102a21;color:#34d399;padding:3px 8px;border-radius:99px;font-size:12px;margin-right:5px'>✓ {p}</span>" for p in flist)
     ms = "".join(f"<span style='background:#2d1619;color:#f87171;padding:3px 8px;border-radius:99px;font-size:12px;margin-right:5px'>✕ {p}</span>" for p in missing)
     body = markdown.markdown(briefing, extensions=["tables"])
     html = f"<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Briefing</title></head><body style='font-family:sans-serif;max-width:740px;margin:auto;padding:20px;background:#0d1017;color:#e5e7eb;line-height:1.6'><div style='position:sticky;top:8px;background:#161b26;padding:14px;border-radius:12px;border:1px solid #2a3346'><div style='font-size:12px;color:#94a3b8'>{now}</div><audio controls src='today.mp3' style='width:100%;margin:8px 0'></audio><div>{ok}{ms}</div></div>{body}</body></html>"
     with open("./docs/index.html", "w") as f:
         f.write(html)
-    print("\nDONE! Run: open docs/index.html")
+    print("\nDONE!")
 
 asyncio.run(main())
