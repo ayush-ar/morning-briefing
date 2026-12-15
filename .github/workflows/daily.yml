@@ -2,8 +2,10 @@ name: Daily Morning Briefing
 
 on:
   schedule:
-    # 05:30 UTC = 11:00 AM IST, Monday through Friday
+    # Primary run: 11:00 AM IST (05:30 UTC), Monday through Friday
     - cron: '30 5 * * 1-5'
+    # Auto-recovery backup run: 11:35 AM IST (06:05 UTC), Monday through Friday
+    - cron: '5 6 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -15,14 +17,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Skip backup run if today already succeeded
+        id: check
+        if: github.event_name == 'schedule'
+        run: |
+          TODAY=$(TZ='Asia/Kolkata' date +%Y-%m-%d)
+          if [ -f docs/last_success.txt ] && [ "$(cat docs/last_success.txt)" = "$TODAY" ]; then
+            echo "Today's briefing ($TODAY) is already live. Skipping backup run."
+            echo "skip=true" >> $GITHUB_OUTPUT
+          else
+            echo "skip=false" >> $GITHUB_OUTPUT
+          fi
+
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: '3.11'
 
       - name: Install dependencies
+        if: steps.check.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
       - name: Run briefing pipeline
+        if: steps.check.outputs.skip != 'true'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -30,12 +47,15 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python run_briefing.py
 
       - name: Publish updated briefing
+        if: steps.check.outputs.skip != 'true'
         run: |
           git config user.name "Briefing Bot"
           git config user.email "bot@users.noreply.github.com"
-          git add docs/index.html docs/today.mp3
+          git add docs/index.html docs/today.mp3 docs/last_success.txt
           git commit -m "Update briefing" || exit 0
           git push
