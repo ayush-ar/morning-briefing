@@ -1,6 +1,6 @@
 name: Daily Morning Briefing
 
-  on:
+on:
   schedule:
     # 05:30 UTC = 11:00 AM IST, Monday through Friday
     - cron: '30 5 * * 1-5'
