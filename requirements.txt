@@ -1,0 +1,6 @@
+telethon
+cryptg
+google-genai
+edge-tts
+markdown
+python-dotenv
