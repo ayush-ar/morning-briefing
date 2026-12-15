@@ -62,13 +62,26 @@ async def fetch_papers():
     missing = [p for p in core if not any(k.startswith(p) for k in found)]
     return found, missing
 
+def ask_gemini(contents, retries=4):
+    for attempt in range(retries):
+        try:
+            return client_ai.models.generate_content(model=MODEL, contents=contents)
+        except Exception as e:
+            if ("503" in str(e) or "429" in str(e)) and attempt < retries - 1:
+                wait = 30 * (attempt + 1)
+                print(f"Gemini busy ({e}). Retrying in {wait}s...")
+                time.sleep(wait)
+            else:
+                # Fallback to gemini-2.5-flash if primary model stays overloaded
+                return client_ai.models.generate_content(model="gemini-2.5-flash", contents=contents)
+                
 def extract_one(lbl, path):
     print(f"Extracting {lbl}...")
     up = client_ai.files.upload(file=path)
     p = (f"Analyst reading {lbl}. Extract ONLY top 5 strategic stories on capital flows, "
          "AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts. "
          "Output Source, Headline, Key Data, and Strategic Signal (3 sentences).")
-    res = client_ai.models.generate_content(model=MODEL, contents=[up, p])
+    res = ask_gemini([up, p])
     client_ai.files.delete(name=up.name)
     return res.text
 
@@ -76,7 +89,7 @@ def build_all(extracts, found_list, missing):
     with open("executive_prompt.txt") as f:
         master = f.read()
     meta = f"INCLUDED ({len(found_list)}): {', '.join(found_list)}\nMISSING: {', '.join(missing) or 'None'}\n"
-    briefing = client_ai.models.generate_content(model=MODEL, contents=[master, meta, extracts]).text
+    briefing = ask_gemini([master, meta, extracts]).text
     time.sleep(15)
     day = datetime.now().strftime("%A, %B %d")
     miss_txt = f"Note briefly that {', '.join(missing)} were not posted by press time." if missing else ""
@@ -84,9 +97,9 @@ def build_all(extracts, found_list, missing):
              f"Start verbatim: 'Good morning. It is {day}. Today's executive intelligence briefing "
              f"is distilled from {len(found_list)} editions: {', '.join(found_list)}.' {miss_txt} "
              "No markdown, bullets, or section letters. Spell out bps and crore rupees. 1500-1800 words.")
-    script = client_ai.models.generate_content(model=MODEL, contents=[pod_p, briefing]).text
+    script = ask_gemini([pod_p, briefing]).text
     return briefing, script
-
+    
 async def main():
     found, missing = await fetch_papers()
     if not found:
