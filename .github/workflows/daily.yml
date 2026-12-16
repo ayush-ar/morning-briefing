@@ -22,11 +22,11 @@ jobs:
         if: github.event.schedule == '5 6 * * 1-5'
         run: |
           TODAY=$(TZ='Asia/Kolkata' date +%Y-%m-%d)
-          if [ -f docs/last_success.txt ] && [ "$(cat docs/last_success.txt)" = "$TODAY" ]; then
+          if [ -f docs/last_success.txt ] &amp;&amp; [ "$(cat docs/last_success.txt)" = "$TODAY" ]; then
             echo "Today's briefing ($TODAY) is already live. Skipping backup run."
-            echo "skip=true" >> $GITHUB_OUTPUT
+            echo "skip=true" &gt;&gt; $GITHUB_OUTPUT
           else
-            echo "skip=false" >> $GITHUB_OUTPUT
+            echo "skip=false" &gt;&gt; $GITHUB_OUTPUT
           fi
 
       - uses: actions/setup-python@v5
@@ -59,3 +59,47 @@ jobs:
           git add docs/index.html docs/today.mp3 docs/last_success.txt
           git commit -m "Update briefing" || exit 0
           git push
+
+      - name: Notify Telegram Saved Messages on workflow failure
+        if: failure() &amp;&amp; steps.check.outputs.skip != 'true'
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+        run: |
+          python - &lt;&lt; 'EOF'
+          import asyncio, os
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+
+          async def main():
+              msg = (
+                  "❌ GitHub Actions Workflow Failed: Daily Morning Briefing\n"
+                  f"Trigger: {os.environ.get('GITHUB_EVENT_NAME')}\n"
+                  f"Run URL: {os.environ.get('GITHUB_SERVER_URL')}/{os.environ.get('GITHUB_REPOSITORY')}/actions/runs/{os.environ.get('GITHUB_RUN_ID')}"
+              )
+              async with TelegramClient(
+                  StringSession(os.environ["TG_SESSION_STRING"]),
+                  int(os.environ["TG_API_ID"]),
+                  os.environ["TG_API_HASH"],
+              ) as tg:
+                  await tg.send_message("me", msg)
+
+          asyncio.run(main())
+          EOF
+
+      - name: Send email notification (success and failure)
+        if: always() &amp;&amp; steps.check.outputs.skip != 'true'
+        uses: dawiddsmith/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: 465
+          username: ${{ secrets.SMTP_USER }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: ${{ job.status == 'success' &amp;&amp; '✅ Morning Briefing Ready' || '❌ Morning Briefing Failed' }}
+          body: |
+            Status: ${{ job.status }}
+            Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            Live briefing: https://ayush-ar.github.io/morning-briefing/
+          to: ${{ secrets.SMTP_USER }}
+          from: Briefing Automation
