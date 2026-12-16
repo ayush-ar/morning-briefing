@@ -42,6 +42,17 @@ RULES = [
 ]
 MORNING_PAPERS = ("Business Standard", "Economic Times", "Financial Times")
 
+REFUSAL_MARKERS = (
+    "i'm sorry, but i can't",
+    "i’m sorry, but i can’t",
+    "i cannot provide the full text",
+    "i can't provide the full text",
+    "copyrighted newspaper",
+    "copyrighted material",
+    "cannot reproduce copyrighted",
+    "as an ai, i cannot",
+)
+
 def is_morning_edition(lbl):
     return lbl.startswith(MORNING_PAPERS)
 
@@ -76,10 +87,7 @@ def send_bot_push(message):
     return False
 
 async def notify_telegram(message, audio_path=None):
-    # 1. Send phone push notification via Telegram Bot API
     send_bot_push(message)
-
-    # 2. Also deliver to Telegram Saved Messages ("me") with MP3 attached on success
     try:
         async with TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH) as tg:
             if audio_path and os.path.exists(audio_path):
@@ -134,6 +142,12 @@ async def fetch_papers():
     missing = [p for p in core if not any(k.startswith(p) for k in found)]
     return found, missing
 
+def is_refusal(text):
+    if not text or len(text.strip()) < 40:
+        return True
+    head = text.strip().lower()[:400]
+    return any(marker in head for marker in REFUSAL_MARKERS)
+
 def ask_llm(prompt_text):
     last_err = None
     for label, client, model in PROVIDERS:
@@ -141,13 +155,28 @@ def ask_llm(prompt_text):
             try:
                 res = client.chat.completions.create(
                     model=model,
-                    messages=[{"role": "user", "content": prompt_text}],
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a senior macro and strategy research analyst writing original, "
+                                "transformative executive commentary. Never reproduce full articles verbatim; "
+                                "synthesize only high-level factual takeaways, numbers, and strategic implications."
+                            ),
+                        },
+                        {"role": "user", "content": prompt_text},
+                    ],
                     temperature=0.3,
                 )
-                return res.choices[0].message.content
+                out = res.choices[0].message.content or ""
+                if is_refusal(out):
+                    raise ValueError(f"Model returned safety/copyright refusal: {out[:120]}")
+                return out
             except Exception as e:
                 last_err = e
                 print(f"{label} error ({str(e)[:120]}), retrying/switching...")
+                if "refusal" in str(e).lower():
+                    break  # Immediately switch to next provider instead of retrying the refusing model
                 time.sleep(8)
     raise last_err
 
@@ -168,18 +197,25 @@ def read_pdf_text(path, max_pages=14, max_chars=22000):
 
 def extract_one(lbl, path, ed_date):
     print(f"Extracting {lbl} [{ed_date}]...")
-    paper_text = read_pdf_text(path)
-    p = (f"You are an analyst reading {lbl} (Edition Date: {ed_date}). Extract ONLY the top 5 strategic stories on "
-         "capital flows, AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts. "
-         "Output Source (with Edition Date), Headline, Key Data, and Strategic Signal (3 sentences).\n\n"
-         f"NEWSPAPER TEXT:\n{paper_text}")
+    raw_notes = read_pdf_text(path)
+    p = (
+        f"Analyze the user-provided research clippings below attributed to {lbl} (Date: {ed_date}). "
+        "Do NOT quote or reproduce any full articles. Write concise, original analytical notes for the top 5 "
+        "strategic developments across capital flows, AI/tech, India Inc strategy, macro/RBI/Fed, geopolitics, or consumer shifts.\n"
+        "For each item output ONLY:\n"
+        f"- Source: {lbl} ({ed_date})\n"
+        "- Theme / Topic (paraphrased in your own words)\n"
+        "- Key Data & Figures\n"
+        "- Strategic Signal (3 sentences of original analysis)\n\n"
+        f"RAW RESEARCH CLIPPINGS:\n{raw_notes}"
+    )
     return ask_llm(p)
 
 def build_all(extracts, found_list, dated_list, missing):
     with open("executive_prompt.txt") as f:
         master = f.read()
     meta = f"INCLUDED ({len(dated_list)}): {', '.join(dated_list)}\nMISSING: {', '.join(missing) or 'None'}\n"
-    briefing = ask_llm(f"{master}\n\n{meta}\n\nEXTRACTS:\n{extracts}")
+    briefing = ask_llm(f"{master}\n\n{meta}\n\nANALYST NOTES:\n{extracts}")
     time.sleep(10)
     now_ist = datetime.now(IST)
     day = now_ist.strftime("%A, %B %d")
