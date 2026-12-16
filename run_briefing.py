@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from openai import OpenAI
-from pypdf import PdfReader
+import fitz
 import edge_tts, markdown
 
 load_dotenv()
@@ -52,18 +52,34 @@ def classify(name):
             return lbl
     return None
 
-async def notify_telegram(message, audio_path=None):
-    # 1. Optional Bot API push notification (gives loud mobile push alert if configured)
+def send_bot_push(message):
     bot_token = os.environ.get("TG_BOT_TOKEN")
     chat_id = os.environ.get("TG_CHAT_ID")
-    if bot_token and chat_id:
-        try:
-            data = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode()
-            urllib.request.urlopen(f"https://api.telegram.org/bot{bot_token}/sendMessage", data=data, timeout=15)
-        except Exception as e:
-            print("Bot notify warning:", e)
+    if not bot_token or not chat_id:
+        print("Telegram Bot push skipped: TG_BOT_TOKEN or TG_CHAT_ID secret is missing.")
+        return False
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": message[:4096],
+        "disable_web_page_preview": "true",
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status == 200:
+                print("Telegram Bot push notification sent.")
+                return True
+            print(f"Telegram Bot push returned HTTP {resp.status}")
+    except Exception as e:
+        print("Telegram Bot push warning:", e)
+    return False
 
-    # 2. Always deliver to Telegram Saved Messages ("me") with MP3 attached on success
+async def notify_telegram(message, audio_path=None):
+    # 1. Send phone push notification via Telegram Bot API
+    send_bot_push(message)
+
+    # 2. Also deliver to Telegram Saved Messages ("me") with MP3 attached on success
     try:
         async with TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH) as tg:
             if audio_path and os.path.exists(audio_path):
@@ -104,7 +120,6 @@ async def fetch_papers():
 
     async with TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH) as tg:
         found = await scan_channels(tg, morning_cutoff, night_cutoff)
-        # Fallback for off-hours manual tests (e.g., running at 1 AM before morning papers drop)
         if not any(is_morning_edition(k) for k in found):
             print("No morning editions posted yet; falling back to rolling 24h window for immediate run...")
             rolling_24h = datetime.now(timezone.utc) - timedelta(hours=24)
@@ -137,14 +152,18 @@ def ask_llm(prompt_text):
     raise last_err
 
 def read_pdf_text(path, max_pages=14, max_chars=22000):
-    reader = PdfReader(path)
+    doc = fitz.open(path)
     chunks = []
-    for page in reader.pages[:max_pages]:
-        txt = page.extract_text() or ""
-        if txt.strip():
-            chunks.append(txt)
+    for page in doc[:max_pages]:
+        try:
+            txt = page.get_text("text") or ""
+            if txt.strip():
+                chunks.append(txt)
+        except Exception as e:
+            print(f"Skipping unreadable page in {path}: {e}")
         if sum(len(c) for c in chunks) >= max_chars:
             break
+    doc.close()
     return "\n".join(chunks)[:max_chars]
 
 def extract_one(lbl, path, ed_date):
