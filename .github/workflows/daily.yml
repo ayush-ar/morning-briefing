@@ -2,10 +2,8 @@ name: Daily Morning Briefing
 
 on:
   schedule:
-    # Primary run: 11:00 AM IST (05:30 UTC), Monday through Friday
-    - cron: '30 5 * * 1-5'
-    # Auto-recovery backup run: 11:35 AM IST (06:05 UTC), Monday through Friday
-    - cron: '5 6 * * 1-5'
+    # Runs at 11:00 AM IST (05:30 UTC) every day
+    - cron: '30 5 * * *'
   workflow_dispatch:
 
 permissions:
@@ -14,92 +12,64 @@ permissions:
 jobs:
   build-briefing:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - name: Skip backup run if today already succeeded
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if already succeeded today (IST)
         id: check
-        if: github.event.schedule == '5 6 * * 1-5'
         run: |
           TODAY=$(TZ='Asia/Kolkata' date +%Y-%m-%d)
-          if [ -f docs/last_success.txt ] &amp;&amp; [ "$(cat docs/last_success.txt)" = "$TODAY" ]; then
-            echo "Today's briefing ($TODAY) is already live. Skipping backup run."
-            echo "skip=true" &gt;&gt; $GITHUB_OUTPUT
+          if [ -f docs/last_success.txt ] && [ "$(cat docs/last_success.txt)" = "$TODAY" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "Briefing already generated for $TODAY. Skipping scheduled run."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
-            echo "skip=false" &gt;&gt; $GITHUB_OUTPUT
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
         if: steps.check.outputs.skip != 'true'
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: Install dependencies
         if: steps.check.outputs.skip != 'true'
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install telethon openai pymupdf edge-tts markdown python-dotenv
 
-      - name: Run briefing pipeline
+      - name: Run morning briefing pipeline
         if: steps.check.outputs.skip != 'true'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python run_briefing.py
 
-      - name: Publish updated briefing
+      - name: Commit and push generated briefing
         if: steps.check.outputs.skip != 'true'
         run: |
-          git config user.name "Briefing Bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add docs/index.html docs/today.mp3 docs/last_success.txt
-          git commit -m "Update briefing" || exit 0
-          git push
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update morning briefing ($(TZ='Asia/Kolkata' date +'%Y-%m-%d %H:%M IST'))"
+            git push
+          else
+            echo "No changes to commit."
+          fi
 
-      - name: Notify Telegram Saved Messages on workflow failure
-        if: failure() &amp;&amp; steps.check.outputs.skip != 'true'
+      - name: Notify Telegram Bot on workflow failure
+        if: failure() && steps.check.outputs.skip != 'true'
         env:
-          TG_API_ID: ${{ secrets.TG_API_ID }}
-          TG_API_HASH: ${{ secrets.TG_API_HASH }}
-          TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          python - &lt;&lt; 'EOF'
-          import asyncio, os
-          from telethon import TelegramClient
-          from telethon.sessions import StringSession
-
-          async def main():
-              msg = (
-                  "❌ GitHub Actions Workflow Failed: Daily Morning Briefing\n"
-                  f"Trigger: {os.environ.get('GITHUB_EVENT_NAME')}\n"
-                  f"Run URL: {os.environ.get('GITHUB_SERVER_URL')}/{os.environ.get('GITHUB_REPOSITORY')}/actions/runs/{os.environ.get('GITHUB_RUN_ID')}"
-              )
-              async with TelegramClient(
-                  StringSession(os.environ["TG_SESSION_STRING"]),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"],
-              ) as tg:
-                  await tg.send_message("me", msg)
-
-          asyncio.run(main())
-          EOF
-
-      - name: Send email notification (success and failure)
-        if: always() &amp;&amp; steps.check.outputs.skip != 'true'
-        uses: dawiddsmith/action-send-mail@v3
-        with:
-          server_address: ${{ secrets.SMTP_SERVER }}
-          server_port: 465
-          username: ${{ secrets.SMTP_USER }}
-          password: ${{ secrets.SMTP_PASSWORD }}
-          subject: ${{ job.status == 'success' &;&; '✅ Morning Briefing Ready' || '❌ Morning Briefing Failed' }}
-          body: |
-            Status: ${{ job.status }}
-            Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            Live briefing: https://ayush-ar.github.io/morning-briefing/
-          to: ${{ secrets.SMTP_USER }}
-          from: Briefing Automation
+          curl -s -X POST "
