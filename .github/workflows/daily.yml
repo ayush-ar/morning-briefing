@@ -2,8 +2,11 @@ name: Daily Morning Briefing
 
 on:
   schedule:
-    # Runs at 11:00 AM IST (05:30 UTC) every day
-    - cron: '30 5 * * *'
+    # Primary off-peak run: 10:47 AM IST (05:17 UTC)
+    - cron: '17 5 * * *'
+    # Backup retry run in case GitHub delays/drops the primary: 12:17 PM IST (06:47 UTC)
+    # (Skipped automatically by last_success.txt if the primary already succeeded today)
+    - cron: '47 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -72,4 +75,6 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          curl -s -X POST "
+          curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TG_CHAT_ID}" \
+            --data-urlencode "text=❌ GitHub Actions Workflow Failed: Daily Morning Briefing (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
