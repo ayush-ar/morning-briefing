@@ -15,7 +15,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 SITE_URL = "https://ayush-ar.github.io/morning-briefing/"
 HOST_NAME = "Daisy"
 
-# Build free multi-provider cascade (Groq -> OpenRouter -> Gemini)
+# Free multi-provider cascade (Groq -> OpenRouter -> Gemini)
 PROVIDERS = []
 if os.environ.get("GROQ_API_KEY"):
     groq = OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
@@ -28,18 +28,46 @@ if os.environ.get("GEMINI_API_KEY"):
     gem_client = OpenAI(api_key=os.environ["GEMINI_API_KEY"], base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
     PROVIDERS.append(("Gemini 3.5 Flash-Lite", gem_client, "gemini-3.5-flash-lite"))
 
-CHANNELS = [-1001973180464, -1002659230571, -1001904655818]
+# Known channel IDs + automatic name matching for all 5 requested Telegram groups
+FALLBACK_CHANNEL_IDS = [-1001973180464, -1002659230571, -1001904655818]
+TARGET_GROUP_KEYWORDS = [
+    "economic times",
+    "international newspapers",
+    "business standard",
+]
+
+# Strict Source Allowlist (WSJ included, WaPo removed; consulting & IB research included)
 RULES = [
-    ("Business Standard (Bengaluru)", r"\bbs\b.*bengaluru", ""),
-    ("Business Standard (Delhi)", r"\bbs\b.*delhi", ""),
-    ("Economic Times (Bengaluru)", r"\bet[-_\s]*(bangalore|bengaluru)", ""),
-    ("Economic Times (Delhi)", r"\bet[-_\s]*delhi", ""),
-    ("Financial Times Asia", r"\bft\s*asia\b", ""),
-    ("Financial Times US", r"\bft\s*us\b", ""),
-    ("Financial Times UK", r"\bft\s*uk\b", ""),
+    ("Business Standard (Bengaluru)", r"\bbs\b.*(bengaluru|bangalore)|business\s*standard.*(bengaluru|bangalore)", ""),
+    ("Business Standard (Delhi)", r"\bbs\b.*delhi|business\s*standard.*delhi", ""),
+    ("Business Standard", r"(\bbs\b|business\s*standard)", ""),
+    ("Economic Times (Bengaluru)", r"\bet[-_\s]*(bangalore|bengaluru)|economic\s*times.*(bangalore|bengaluru)", ""),
+    ("Economic Times (Delhi)", r"\bet[-_\s]*delhi|economic\s*times.*delhi", ""),
+    ("Economic Times", r"(\bet\b|economic\s*times)", ""),
+    ("Financial Times Asia", r"\bft[-_\s]*asia\b|financial\s*times.*asia", ""),
+    ("Financial Times US", r"\bft[-_\s]*us\b|financial\s*times.*us", ""),
+    ("Financial Times EU/UK", r"\bft[-_\s]*(eu|europe|uk)\b|financial\s*times.*(eu|europe|uk)", ""),
     ("The New York Times", r"(new[-_\s]*york[-_\s]*times|\bnyt\b)", "international"),
-    ("The Washington Post", r"(washington[-_\s]*post|\bwapo\b)", ""),
-    ("The Guardian UK", r"the\s*guardian\s*uk", "(g2|journal)"),
+    ("The Wall Street Journal", r"(wall[-_\s]*street[-_\s]*journal|\bwsj\b)", ""),
+    ("The Guardian UK", r"the\s*guardian(\s*uk)?", "(g2|journal)"),
+    # Investment Banking & Consulting Research Allowlist
+    ("Goldman Sachs Research", r"goldman\s*sachs", ""),
+    ("Morgan Stanley Research", r"morgan\s*stanley", ""),
+    ("J.P. Morgan Research", r"(j\.?p\.?\s*morgan|jpmorgan)", ""),
+    ("McKinsey Research", r"mckinsey", ""),
+    ("BCG Research", r"\bbcg\b|boston\s*consulting", ""),
+    ("Bain Research", r"\bbain\b", ""),
+]
+
+CORE_NEWSPAPERS = [
+    "Business Standard",
+    "Economic Times",
+    "Financial Times Asia",
+    "Financial Times US",
+    "Financial Times EU/UK",
+    "The New York Times",
+    "The Wall Street Journal",
+    "The Guardian UK",
 ]
 MORNING_PAPERS = ("Business Standard", "Economic Times", "Financial Times")
 
@@ -98,49 +126,76 @@ async def notify_telegram(message, audio_path=None):
     except Exception as e:
         print("Saved Messages notify warning:", e)
 
-async def scan_channels(tg, morning_cutoff, night_cutoff):
+async def resolve_target_chats(tg):
+    """Dynamically locates all requested Telegram groups by title, plus fallback IDs."""
+    chats = {}
+    async for dialog in tg.iter_dialogs():
+        title_low = (dialog.name or "").lower()
+        if any(kw in title_low for kw in TARGET_GROUP_KEYWORDS):
+            chats[dialog.id] = (dialog.entity, dialog.name)
+            print(f"Discovered Telegram group: '{dialog.name}' (id={dialog.id})")
+    for cid in FALLBACK_CHANNEL_IDS:
+        if cid not in chats:
+            try:
+                ent = await tg.get_entity(cid)
+                chats[cid] = (ent, getattr(ent, "title", str(cid)))
+            except Exception as e:
+                print(f"Skipping fallback ID {cid}: {e}")
+    return list(chats.values())
+
+async def scan_channels(tg, target_chats, cutoff_utc):
     found = {}
-    for cid in CHANNELS:
-        async for msg in tg.iter_messages(cid, limit=60):
-            if msg.date < night_cutoff:
-                break
-            if msg.file and msg.file.name and msg.file.name.lower().endswith(".pdf"):
-                lbl = classify(msg.file.name)
-                if not lbl or lbl in found:
-                    continue
-                if is_morning_edition(lbl) and msg.date < morning_cutoff:
-                    continue
-                if "Delhi" in lbl and lbl.replace("Delhi", "Bengaluru") in found:
-                    continue
-                dest = "./todays_papers/" + re.sub(r"[^a-zA-Z0-9._-]", "_", msg.file.name)
-                print(f"Downloading [{lbl}]...")
-                await msg.download_media(file=dest)
-                found[lbl] = dest
-                await asyncio.sleep(1.0)
+    delivery_log = []
+    for entity, chat_name in target_chats:
+        try:
+            async for msg in tg.iter_messages(entity, limit=80):
+                if msg.date < cutoff_utc:
+                    break
+                if msg.file and msg.file.name and msg.file.name.lower().endswith(".pdf"):
+                    lbl = classify(msg.file.name)
+                    if not lbl:
+                        continue
+                    msg_ist = msg.date.astimezone(IST).strftime("%d %b %I:%M %p IST")
+                    delivery_log.append(f"{lbl} <- {chat_name} @ {msg_ist}")
+                    if lbl in found:
+                        continue
+                    if "Delhi" in lbl and lbl.replace("Delhi", "Bengaluru") in found:
+                        continue
+                    dest = "./todays_papers/" + re.sub(r"[^a-zA-Z0-9._-]", "_", msg.file.name)
+                    print(f"Downloading [{lbl}] from '{chat_name}' (delivered {msg_ist})...")
+                    await msg.download_media(file=dest)
+                    found[lbl] = dest
+                    await asyncio.sleep(1.0)
+        except Exception as e:
+            print(f"Error scanning '{chat_name}': {e}")
+
+    if delivery_log:
+        print("\n--- Telegram PDF Delivery Times (IST) ---")
+        for line in delivery_log[:25]:
+            print(" ", line)
+        print("-----------------------------------------\n")
     return found
 
 async def fetch_papers():
     shutil.rmtree("./todays_papers", ignore_errors=True)
     os.makedirs("./todays_papers", exist_ok=True)
-    now_ist = datetime.now(IST)
-    today_start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
-    morning_cutoff = today_start_ist.astimezone(timezone.utc)
-    night_cutoff = (today_start_ist - timedelta(hours=8)).astimezone(timezone.utc)
+    # 30-hour window catches both morning editions and international PDFs delivered late/early morning
+    cutoff_30h = datetime.now(timezone.utc) - timedelta(hours=30)
 
     async with TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH) as tg:
-        found = await scan_channels(tg, morning_cutoff, night_cutoff)
-        if not any(is_morning_edition(k) for k in found):
-            print("No morning editions posted yet; falling back to rolling 24h window for immediate run...")
-            rolling_24h = datetime.now(timezone.utc) - timedelta(hours=24)
-            found = await scan_channels(tg, rolling_24h, rolling_24h)
+        target_chats = await resolve_target_chats(tg)
+        print(f"Scanning {len(target_chats)} Telegram groups/channels...")
+        found = await scan_channels(tg, target_chats, cutoff_30h)
 
-    for b in ["Business Standard", "Economic Times"]:
-        if f"{b} (Bengaluru)" in found and f"{b} (Delhi)" in found:
-            del found[f"{b} (Delhi)"]
-    core = ["Business Standard", "Economic Times", "Financial Times Asia",
-            "Financial Times US", "Financial Times UK", "The New York Times",
-            "The Washington Post", "The Guardian UK"]
-    missing = [p for p in core if not any(k.startswith(p) for k in found)]
+    # Prefer regional Bengaluru edition over Delhi / generic duplicates
+    for base in ["Business Standard", "Economic Times"]:
+        if f"{base} (Bengaluru)" in found:
+            found.pop(f"{base} (Delhi)", None)
+            found.pop(base, None)
+        elif f"{base} (Delhi)" in found:
+            found.pop(base, None)
+
+    missing = [p for p in CORE_NEWSPAPERS if not any(k.startswith(p) for k in found)]
     return found, missing
 
 def is_refusal(text):
@@ -149,7 +204,7 @@ def is_refusal(text):
     head = text.strip().lower()[:400]
     return any(marker in head for marker in REFUSAL_MARKERS)
 
-def ask_llm(prompt_text):
+def ask_llm(prompt_text, max_tokens=4096):
     last_err = None
     for label, client, model in PROVIDERS:
         for attempt in range(2):
@@ -168,6 +223,7 @@ def ask_llm(prompt_text):
                         {"role": "user", "content": prompt_text},
                     ],
                     temperature=0.3,
+                    max_tokens=max_tokens,
                 )
                 out = res.choices[0].message.content or ""
                 if is_refusal(out):
@@ -181,20 +237,50 @@ def ask_llm(prompt_text):
                 time.sleep(8)
     raise last_err
 
+def deduplicate_paragraphs(text):
+    seen = set()
+    cleaned = []
+    for block in re.split(r"\n{2,}", text):
+        norm = re.sub(r"\s+", " ", block).strip().lower()
+        if len(norm) > 25 and norm in seen:
+            continue
+        if norm:
+            seen.add(norm)
+            cleaned.append(block.strip())
+    return "\n\n".join(cleaned)
+
 def read_pdf_text(path, max_pages=14, max_chars=22000):
     doc = fitz.open(path)
     chunks = []
     for page in doc[:max_pages]:
         try:
             txt = page.get_text("text") or ""
-            if txt.strip():
+            # Clean hyphenated line-breaks and excess whitespace from PyMuPDF
+            txt = re.sub(r"-\n(\w)", r"\1", txt)
+            txt = re.sub(r"(?<!\n)\n(?!\n)", " ", txt)
+            txt = re.sub(r"[ \t]+", " ", txt).strip()
+            if txt:
                 chunks.append(txt)
         except Exception as e:
             print(f"Skipping unreadable page in {path}: {e}")
         if sum(len(c) for c in chunks) >= max_chars:
             break
     doc.close()
-    return "\n".join(chunks)[:max_chars]
+    return deduplicate_paragraphs("\n\n".join(chunks))[:max_chars]
+
+def normalize_for_tts(script):
+    """Cleans markdown remnants, spells out financial abbreviations, and prevents abrupt cutoffs."""
+    s = re.sub(r"[#*`_>~]+", "", script)
+    s = re.sub(r"\b(\d+)\s*bps\b", r"\1 basis points", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bRs\.?\s*", "rupees ", s)
+    s = re.sub(r"\bcr\b", "crore", s, flags=re.IGNORECASE)
+    s = re.sub(r"\blakh\b", "lakh", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    if s and s[-1] not in ".!?":
+        s += "."
+    if "see you tomorrow" not in s.lower():
+        s += f" That wraps up today's dispatch. Stay sharp out there—I'm {HOST_NAME}, and I'll see you tomorrow."
+    return s
 
 def extract_one(lbl, path, ed_date):
     print(f"Extracting {lbl} [{ed_date}]...")
@@ -210,26 +296,49 @@ def extract_one(lbl, path, ed_date):
         "- Strategic Signal (3 sentences of original analysis)\n\n"
         f"RAW RESEARCH CLIPPINGS:\n{raw_notes}"
     )
-    return ask_llm(p)
+    return ask_llm(p, max_tokens=2048)
 
-def build_all(extracts, found_list, dated_list, missing):
+def cross_verify_extracts(raw_extracts):
+    """Dedicated fact-checking pass enforcing cross-edition consistency without adding outside stories."""
+    print("Running dedicated cross-verification pass...")
+    verify_prompt = (
+        "You are a fact-checking editor performing a strict cross-verification pass on the analyst notes below.\n"
+        "Rules:\n"
+        "1. Do NOT add any new stories from outside sources.\n"
+        "2. Verify every number, percentage, date, index level, bond yield, commodity price (gold/silver), "
+        "and policy anchor (such as RBI repo rate levels or India-EU FTA export coverage figures) for internal "
+        "and cross-edition consistency.\n"
+        "3. If two editions report conflicting figures for the same metric, explicitly flag the range and reconcile "
+        "using the most recent/authoritative note present in the text.\n"
+        "4. Return the complete, cleaned, cross-verified analyst notes ready for final executive synthesis.\n\n"
+        f"ANALYST NOTES TO VERIFY:\n{raw_extracts}"
+    )
+    return ask_llm(verify_prompt, max_tokens=4096)
+
+def build_all(extracts, dated_list, missing):
     with open("executive_prompt.txt") as f:
         master = f.read()
     meta = f"INCLUDED ({len(dated_list)}): {', '.join(dated_list)}\nMISSING: {', '.join(missing) or 'None'}\n"
-    briefing = ask_llm(f"{master}\n\n{meta}\n\nANALYST NOTES:\n{extracts}")
+    briefing = ask_llm(f"{master}\n\n{meta}\n\nVERIFIED ANALYST NOTES:\n{extracts}", max_tokens=4096)
+    briefing = deduplicate_paragraphs(briefing)
     time.sleep(10)
+
     now_ist = datetime.now(IST)
     day = now_ist.strftime("%A, %B %d")
-    prev_day = (now_ist - timedelta(days=1)).strftime("%B %d")
-    miss_txt = f"Note briefly that {', '.join(missing)} were not posted by press time." if missing else ""
-    pod_p = (f"Convert the briefing below into a solo-host morning podcast script (like Mint Top of the Morning) hosted by {HOST_NAME}. "
-             f"Start verbatim: 'Good morning, I'm {HOST_NAME}. It is {day}, and today's executive intelligence briefing "
-             f"is distilled from {len(found_list)} editions: {', '.join(found_list)}.' "
-             f"Note naturally that The New York Times, Washington Post, and Guardian reflect the {prev_day} evening press cycle while the Indian dailies and Financial Times editions are from this morning. {miss_txt} "
-             f"Sign off warmly at the end as {HOST_NAME}. "
-             "No markdown, bullets, or section letters. Spell out bps and crore rupees. 1500-1800 words.\n\n"
-             f"BRIEFING:\n{briefing}")
-    script = ask_llm(pod_p)
+    pod_p = (
+        f"Convert the briefing below into a crisp solo-host morning podcast script hosted by {HOST_NAME}.\n"
+        f"STRICT SPOKEN STYLE RULES:\n"
+        f"1. Start verbatim: 'Good morning, I'm {HOST_NAME}. It is {day}. Here is what matters most in the global markets and strategy today.'\n"
+        "2. DO NOT spell out, list, or read aloud the names of newspapers or sources (no saying Business Standard, Economic Times, FT, NYT, WSJ, Guardian, etc.)—blend the insights seamlessly as one authoritative briefing.\n"
+        "3. Write in natural broadcast pacing with short, punchy 12 to 20 word spoken sentences.\n"
+        "4. Spell out 'basis points' instead of 'bps' and 'crore rupees' instead of 'cr'. No markdown, bullets, or section letters.\n"
+        "5. End with one sharp, thought-provoking takeaway line about what to watch next, then close warmly with: "
+        f"'I'm {HOST_NAME}—have a focused day ahead, and I'll see you tomorrow.'\n"
+        "6. Target 1300 to 1600 words so the ending is never cut off.\n\n"
+        f"BRIEFING:\n{briefing}"
+    )
+    raw_script = ask_llm(pod_p, max_tokens=4096)
+    script = normalize_for_tts(raw_script)
     return briefing, script
 
 def render_html(now_str, dated_list, missing, briefing_md):
@@ -257,7 +366,6 @@ def render_html(now_str, dated_list, missing, briefing_md):
     --text-main: #e2e8f0;
     --text-muted: #94a3b8;
     --accent: #38bdf8;
-    --accent-warm: #f59e0b;
     --ok-bg: rgba(16, 185, 129, 0.12);
     --ok-border: rgba(52, 211, 153, 0.3);
     --ok-text: #6ee7b7;
@@ -282,10 +390,7 @@ def render_html(now_str, dated_list, missing, briefing_md):
     line-height: 1.68;
     padding: 24px 16px 64px;
   }}
-  .wrap {{
-    max-width: 780px;
-    margin: 0 auto;
-  }}
+  .wrap {{ max-width: 780px; margin: 0 auto; }}
   .masthead {{
     display: flex;
     justify-content: space-between;
@@ -332,100 +437,32 @@ def render_html(now_str, dated_list, missing, briefing_md):
     padding: 16px 18px;
     margin-bottom: 24px;
   }}
-  .host-row {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 10px;
-  }}
-  .host-info {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }}
+  .host-row {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }}
+  .host-info {{ display: flex; align-items: center; gap: 10px; }}
   .avatar {{
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
+    width: 34px; height: 34px; border-radius: 50%;
     background: linear-gradient(135deg, #38bdf8, #818cf8);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-weight: 700;
-    font-size: 14px;
-    color: #070b14;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 14px; color: #070b14;
     box-shadow: 0 0 16px rgba(56, 189, 248, 0.45);
   }}
-  .host-name {{
-    font-size: 14px;
-    font-weight: 600;
-    color: #f1f5f9;
-  }}
-  .host-sub {{
-    font-size: 12px;
-    color: var(--text-muted);
-  }}
-  .eq {{
-    display: flex;
-    align-items: flex-end;
-    gap: 3px;
-    height: 16px;
-    opacity: 0.45;
-    transition: opacity 0.2s ease;
-  }}
+  .host-name {{ font-size: 14px; font-weight: 600; color: #f1f5f9; }}
+  .host-sub {{ font-size: 12px; color: var(--text-muted); }}
+  .eq {{ display: flex; align-items: flex-end; gap: 3px; height: 16px; opacity: 0.45; transition: opacity 0.2s ease; }}
   .eq.playing {{ opacity: 1; }}
-  .eq span {{
-    width: 3px;
-    height: 5px;
-    background: var(--accent);
-    border-radius: 2px;
-  }}
+  .eq span {{ width: 3px; height: 5px; background: var(--accent); border-radius: 2px; }}
   .eq.playing span {{ animation: bounce 0.9s infinite ease-in-out; }}
   .eq.playing span:nth-child(2) {{ animation-delay: 0.15s; }}
   .eq.playing span:nth-child(3) {{ animation-delay: 0.3s; }}
   .eq.playing span:nth-child(4) {{ animation-delay: 0.45s; }}
-  @keyframes bounce {{
-    0%, 100% {{ height: 4px; }}
-    50% {{ height: 16px; }}
-  }}
-  audio {{
-    width: 100%;
-    height: 38px;
-    border-radius: 8px;
-    margin-bottom: 12px;
-    color-scheme: dark;
-  }}
-  .badges {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }}
-  .badge {{
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    font-weight: 500;
-    padding: 3px 10px;
-    border-radius: 999px;
-  }}
-  .badge .dot {{
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-  }}
-  .badge.ok {{
-    background: var(--ok-bg);
-    border: 1px solid var(--ok-border);
-    color: var(--ok-text);
-  }}
+  @keyframes bounce {{ 0%, 100% {{ height: 4px; }} 50% {{ height: 16px; }} }}
+  audio {{ width: 100%; height: 38px; border-radius: 8px; margin-bottom: 12px; color-scheme: dark; }}
+  .badges {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+  .badge {{ display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 500; padding: 3px 10px; border-radius: 999px; }}
+  .badge .dot {{ width: 6px; height: 6px; border-radius: 50%; }}
+  .badge.ok {{ background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok-text); }}
   .badge.ok .dot {{ background: #34d399; }}
-  .badge.miss {{
-    background: var(--miss-bg);
-    border: 1px solid var(--miss-border);
-    color: var(--miss-text);
-  }}
+  .badge.miss {{ background: var(--miss-bg); border: 1px solid var(--miss-border); color: var(--miss-text); }}
   .badge.miss .dot {{ background: #fb7185; }}
   .article-card {{
     background: var(--card-bg);
@@ -436,53 +473,19 @@ def render_html(now_str, dated_list, missing, briefing_md):
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
   }}
   .article-card h1, .article-card h2, .article-card h3 {{
-    font-family: 'Newsreader', Georgia, serif;
-    color: #f8fafc;
-    margin-top: 1.6em;
-    margin-bottom: 0.5em;
-    line-height: 1.3;
+    font-family: 'Newsreader', Georgia, serif; color: #f8fafc;
+    margin-top: 1.6em; margin-bottom: 0.5em; line-height: 1.3;
   }}
   .article-card h1:first-child, .article-card h2:first-child {{ margin-top: 0; }}
-  .article-card h2 {{
-    font-size: 22px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-    color: #7dd3fc;
-  }}
-  .article-card h3 {{
-    font-size: 18px;
-    color: #fcd34d;
-  }}
+  .article-card h2 {{ font-size: 22px; padding-bottom: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); color: #7dd3fc; }}
+  .article-card h3 {{ font-size: 18px; color: #fcd34d; }}
   .article-card p {{ margin: 0.75em 0; color: #cbd5e1; }}
   .article-card strong {{ color: #f8fafc; }}
   .article-card ul, .article-card ol {{ padding-left: 20px; color: #cbd5e1; }}
   .article-card li {{ margin-bottom: 8px; }}
-  .article-card blockquote {{
-    margin: 16px 0;
-    padding: 12px 16px;
-    border-left: 3px solid var(--accent);
-    background: rgba(56, 189, 248, 0.06);
-    border-radius: 0 10px 10px 0;
-    color: #e2e8f0;
-  }}
-  .article-card table {{
-    width: 100%;
-    border-collapse: collapse;
-    margin: 18px 0;
-    font-size: 14px;
-    display: block;
-    overflow-x: auto;
-  }}
-  .article-card th, .article-card td {{
-    padding: 10px 12px;
-    border: 1px solid rgba(148, 163, 184, 0.18);
-    text-align: left;
-  }}
-  .article-card th {{
-    background: rgba(30, 41, 59, 0.8);
-    color: #f8fafc;
-    font-weight: 600;
-  }}
+  .article-card table {{ width: 100%; border-collapse: collapse; margin: 18px 0; font-size: 14px; display: block; overflow-x: auto; }}
+  .article-card th, .article-card td {{ padding: 10px 12px; border: 1px solid rgba(148, 163, 184, 0.18); text-align: left; }}
+  .article-card th {{ background: rgba(30, 41, 59, 0.8); color: #f8fafc; font-weight: 600; }}
 </style>
 </head>
 <body>
@@ -494,14 +497,13 @@ def render_html(now_str, dated_list, missing, briefing_md):
       </div>
       <div class="timestamp">{now_str}</div>
     </header>
-
     <section class="player-card">
       <div class="host-row">
         <div class="host-info">
-          <div class="avatar">D</div>
+          <div class="avatar">{HOST_NAME[0]}</div>
           <div>
             <div class="host-name">Hosted by {HOST_NAME}</div>
-            <div class="host-sub">Daily Audio Synthesis • {len(dated_list)} Editions</div>
+            <div class="host-sub">Daily Audio Synthesis • {len(dated_list)} Sources</div>
           </div>
         </div>
         <div class="eq" id="eq"><span></span><span></span><span></span><span></span></div>
@@ -509,10 +511,7 @@ def render_html(now_str, dated_list, missing, briefing_md):
       <audio id="pod" controls src="today.mp3"></audio>
       <div class="badges">{ok_badges}{ms_badges}</div>
     </section>
-
-    <main class="article-card">
-      {body_html}
-    </main>
+    <main class="article-card">{body_html}</main>
   </div>
   <script>
     const pod = document.getElementById('pod');
@@ -529,7 +528,7 @@ async def run_pipeline():
         raise RuntimeError("Set at least one API key secret: GROQ_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY")
     found, missing = await fetch_papers()
     if not found:
-        raise RuntimeError("No matching newspaper PDFs found in Telegram channels.")
+        raise RuntimeError("No matching newspaper PDFs found in any configured Telegram groups.")
 
     now_ist = datetime.now(IST)
     today_date = now_ist.strftime("%d %b %Y")
@@ -542,14 +541,18 @@ async def run_pipeline():
         ed_date = today_date if is_morning_edition(lbl) else prev_date
         parts.append(extract_one(lbl, path, ed_date))
         if i < len(found) - 1:
-            time.sleep(12)
+            time.sleep(10)
 
-    flist = list(found.keys())
-    briefing, script = build_all("\n---\n".join(parts), flist, dated_list, missing)
+    # Dedicated cross-verification stage
+    verified_extracts = cross_verify_extracts("\n---\n".join(parts))
+    time.sleep(8)
+
+    briefing, script = build_all(verified_extracts, dated_list, missing)
 
     os.makedirs("./docs", exist_ok=True)
     mp3_path = "./docs/today.mp3"
-    await edge_tts.Communicate(script, voice="en-US-AvaNeural", rate="+15%").save(mp3_path)
+    # Slower, clearer broadcast pace (+4% instead of +15%)
+    await edge_tts.Communicate(script, voice="en-US-AvaNeural", rate="+4%").save(mp3_path)
 
     now = now_ist.strftime("%d %b %Y • %I:%M %p IST")
     html = render_html(now, dated_list, missing, briefing)
@@ -560,7 +563,7 @@ async def run_pipeline():
 
     summary_msg = (
         f"✅ Morning Briefing with {HOST_NAME} Ready ({now})\n"
-        f"📰 Editions ({len(flist)}/8): {', '.join(flist)}\n"
+        f"📰 Editions ({len(found)}/8 core): {', '.join(found.keys())}\n"
         f"⚠️ Missing: {', '.join(missing) or 'None'}\n"
         f"🔗 Listen & Read: {SITE_URL}"
     )
