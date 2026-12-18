@@ -341,7 +341,7 @@ def build_all(extracts, dated_list, missing):
     script = normalize_for_tts(raw_script)
     return briefing, script
 
-def render_html(now_str, dated_list, missing, briefing_md):
+def render_html(now_str, dated_list, missing, briefing_md, audio_filename):
     ok_badges = "".join(
         f"<span class='badge ok'><span class='dot'></span>{p}</span>" for p in dated_list
     )
@@ -508,7 +508,7 @@ def render_html(now_str, dated_list, missing, briefing_md):
         </div>
         <div class="eq" id="eq"><span></span><span></span><span></span><span></span></div>
       </div>
-      <audio id="pod" controls src="today.mp3"></audio>
+      <audio id="pod" controls src="{audio_filename}"></audio>
       <div class="badges">{ok_badges}{ms_badges}</div>
     </section>
     <main class="article-card">{body_html}</main>
@@ -528,8 +528,12 @@ async def run_pipeline():
         raise RuntimeError("Set at least one API key secret: GROQ_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY")
     found, missing = await fetch_papers()
     if not found:
-        raise RuntimeError("No matching newspaper PDFs found in any configured Telegram groups.")
-
+        now = datetime.now(IST).strftime("%d %b %Y • %I:%M %p IST")
+        await notify_telegram(
+            f"ℹ️ Morning Briefing Skipped ({now})\n"
+            "No matching newspaper PDFs were found in the last 30 hours. Previous briefing remains live."
+        )
+        return
     now_ist = datetime.now(IST)
     today_date = now_ist.strftime("%d %b %Y")
     prev_date = (now_ist - timedelta(days=1)).strftime("%d %b %Y")
@@ -550,12 +554,14 @@ async def run_pipeline():
     briefing, script = build_all(verified_extracts, dated_list, missing)
 
     os.makedirs("./docs", exist_ok=True)
-    mp3_path = "./docs/today.mp3"
+    date_slug = now_ist.strftime("%Y-%m-%d")  # e.g., 2026-12-19
+    audio_filename = f"{date_slug}_Executive_Briefing.mp3"
+    mp3_path = f"./docs/{audio_filename}"
     # Slower, clearer broadcast pace (+4% instead of +15%)
     await edge_tts.Communicate(script, voice="en-US-AvaNeural", rate="+4%").save(mp3_path)
 
     now = now_ist.strftime("%d %b %Y • %I:%M %p IST")
-    html = render_html(now, dated_list, missing, briefing)
+    html = render_html(now, dated_list, missing, briefing, audio_filename)
     with open("./docs/index.html", "w") as f:
         f.write(html)
     with open("./docs/last_success.txt", "w") as f:
