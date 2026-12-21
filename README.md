@@ -1,51 +1,43 @@
-# Automated Daily Executive Morning Briefing
+# The Morning Briefing — Automated Executive Intelligence Pipeline
 
-An automated intelligence pipeline that pulls daily business and international newspaper PDFs from Telegram channels, extracts top strategic stories via a multi-provider LLM cascade, generates an executive HTML briefing with a synthesized audio podcast, publishes to GitHub Pages, and sends push notifications via Telegram.
+A fully automated, zero-cost daily pipeline that synthesizes global macro, markets, and institutional strategy research into a concise **written executive briefing** and a **10–15 minute spoken audio dispatch** (hosted by **Daisy**).
 
-**Live Briefing:** [https://ayush-ar.github.io/morning-briefing/](https://ayush-ar.github.io/morning-briefing/)
-
----
-
-## Architecture & Workflow
-
-1. **Scheduled Trigger:** GitHub Actions runs daily at **11:00 AM IST** (`30 5 * * *` UTC) or manually via `workflow_dispatch`.
-2. **Idempotency Guard:** Checks `docs/last_success.txt` to skip duplicate scheduled runs if today's briefing has already been generated.
-3. **PDF Ingestion (`Telethon`):** Scans configured Telegram channels for morning Indian/FT editions (posted after midnight IST) and previous-evening US/UK editions (`NYT`, `WaPo`, `Guardian UK`). Falls back to a rolling 24-hour window during manual off-cycle runs.
-4. **Extraction & Synthesis (`OpenAI SDK`):**
-   - Extracts up to 14 pages per PDF using `PyMuPDF` (`fitz`).
-   - Distills the top 5 strategic stories per paper and synthesizes a unified briefing + solo-host podcast script using a free-tier fallback cascade:
-     1. Groq (`openai/gpt-oss-120b` → `qwen/qwen3.8-27b`)
-     2. OpenRouter (`openrouter/free`)
-     3. Google Gemini (`gemini-3.5-flash-lite`)
-5. **Audio & Web Publishing (`edge-tts` + `GitHub Pages`):**
-   - Converts the script to MP3 (`en-US-AvaNeural`, `+15%` rate) at `docs/today.mp3`.
-   - Renders a responsive dark-mode webpage at `docs/index.html` and commits updates to `docs/`.
-6. **Telegram Notifications:**
-   - Sends a mobile push alert (on success or failure) via the **Telegram Bot API**.
-   - Delivers the briefing summary and MP3 audio file directly to your Telegram **Saved Messages**.
+**Live Edition:** [https://ayush-ar.github.io/morning-briefing/](https://ayush-ar.github.io/morning-briefing/)
 
 ---
 
-## Tracked Publications
+## Sources Covered
 
-| Region / Desk | Editions Monitored |
-| :--- | :--- |
-| **India (Morning)** | Business Standard (Bengaluru / Delhi fallback), Economic Times (Bengaluru / Delhi fallback) |
-| **Global Finance (Morning)** | Financial Times Asia, Financial Times US, Financial Times UK |
-| **US & UK Press (Prior Evening)** | The New York Times, The Washington Post, The Guardian UK |
+* **Financial & Business Dailies:** *The Economic Times*, *Business Standard*, *Financial Times* (Asia, US & EU/UK), *The Wall Street Journal*, *The New York Times*, *The Guardian UK*
+* **Institutional & Strategy Research:** Goldman Sachs, Morgan Stanley, J.P. Morgan, McKinsey & Company, BCG, Bain & Company
 
 ---
 
-## Repository Structure
+## Architecture & Engineering Highlights
 
-```text
-├── .github/
-│   └── workflows/
-│       └── daily.yml         # GitHub Actions schedule, build, commit, and failure alert
-├── docs/
-│   ├── index.html            # Generated GitHub Pages web briefing
-│   ├── today.mp3             # Generated daily podcast audio
-│   └── last_success.txt      # YYYY-MM-DD (IST) marker to prevent duplicate scheduled runs
-├── executive_prompt.txt      # Master system prompt defining briefing structure & tone
-├── run_briefing.py           # Main ingestion, LLM cascade, TTS, and Telegram pipeline
-└── README.md
+* **Automated Ingestion & Cleaning:** Parses multi-edition global and domestic research inputs, strips formatting artifacts, and deduplicates overlapping content.
+* **Multi-LLM Failover Cascade:** Routes extraction, synthesis, and scripting across **Groq**, **OpenRouter**, and **Gemini** APIs with automatic refusal detection and instant provider failover.
+* **Dedicated Cross-Verification Pass:** Runs an independent fact-checking layer (`cross_verify_extracts()`) to reconcile conflicting figures—such as yields, FX, commodity prices, and policy anchors—across editions without injecting outside stories.
+* **Broadcast-Ready Audio Generation:** Converts the verified memo into a natural-paced spoken script using **Edge-TTS** (`en-US-AvaNeural`, `+4%` rate) with custom normalization for financial abbreviations (`bps`, `crore`, currency markers).
+* **Deterministic Scheduling:** Triggered daily at **11:00 AM IST** via external cron webhooks into GitHub Actions `workflow_dispatch`, using `concurrency` queueing to prevent overlapping collisions.
+* **Zero-Cost Deployment:** Automatically publishes the dated MP3 (`YYYY-MM-DD_Executive_Briefing.mp3`) and responsive web player directly to **GitHub Pages**.
+
+---
+
+## Tech Stack
+
+* **Orchestration:** Python 3.11 • GitHub Actions • External Cron Webhooks
+* **LLM Layer:** Groq • OpenRouter • Gemini (OpenAI-compatible client)
+* **Document & Audio Processing:** PyMuPDF • Edge-TTS • Markdown
+* **Delivery:** GitHub Pages (HTML5 Web Audio Player)
+
+---
+
+## Schedule
+
+* **Daily Trigger:** 11:00 AM IST (05:30 UTC)
+* **Expected Delivery:** ~11:15–11:30 AM IST
+
+---
+
+*Built as an independent automation & AI orchestration project. Feedback and suggestions are welcome.*
