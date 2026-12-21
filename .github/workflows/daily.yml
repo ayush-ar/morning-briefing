@@ -1,11 +1,6 @@
 name: Daily Morning Briefing
 
 on:
-  schedule:
-    # Primary off-peak run: 10:47 AM IST (05:17 UTC)
-    - cron: '17 5 * * *'
-    # Backup retry run in case GitHub delays/drops the primary: 12:17 PM IST (06:47 UTC)
-    - cron: '47 6 * * *'
   workflow_dispatch:
 
 permissions:
